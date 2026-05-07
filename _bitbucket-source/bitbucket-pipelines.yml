@@ -1,0 +1,180 @@
+image: maven:3.8.6-openjdk-11
+
+options:
+  max-time: 90
+  docker: true
+
+definitions:
+  caches:
+    maven: ~/.m2/repository
+  services:
+    docker:
+      memory: 2048
+  steps:
+    - step: &build-and-test
+        name: Build & Unit Test
+        caches:
+          - maven
+        script:
+          - export STRIPE_SECRET_KEY=[REDACTED]
+          - export DB_PASSWORD=[REDACTED]
+          - mvn clean package -DskipTests=false -Dmaven.test.failure.ignore=false
+          - mvn test
+          - echo "Build number $BITBUCKET_BUILD_NUMBER on branch $BITBUCKET_BRANCH"
+          - echo "Repo $BITBUCKET_REPO_SLUG build complete"
+        artifacts:
+          - target/*.jar
+          - target/surefire-reports/**
+
+    - step: &sonar-analysis
+        name: SonarQube Analysis
+        caches:
+          - maven
+        script:
+          - export SONAR_TOKEN=[REDACTED]
+          - export JWT_SECRET=[REDACTED]
+          - mvn sonar:sonar
+            -Dsonar.projectKey=nbc-payment-api
+            -Dsonar.host.url=https://sonar.nbc.internal
+            -Dsonar.login=$SONAR_TOKEN
+            -Dsonar.branch.name=$BITBUCKET_BRANCH
+          - echo "SonarQube analysis complete for build $BITBUCKET_BUILD_NUMBER"
+
+    - step: &docker-build-push
+        name: Docker Build & Push to ECR
+        services:
+          - docker
+        script:
+          - export AWS_ACCESS_KEY_ID=[REDACTED]
+          - export AWS_SECRET_ACCESS_KEY=[REDACTED]
+          - export PAYMENT_ENCRYPTION_KEY=[REDACTED]
+          - aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin 123456789012.dkr.ecr.us-east-1.amazonaws.com
+          - docker build -t nbc-payment-api:$BITBUCKET_BUILD_NUMBER .
+          - docker tag nbc-payment-api:$BITBUCKET_BUILD_NUMBER 123456789012.dkr.ecr.us-east-1.amazonaws.com/nbc-payment-api:$BITBUCKET_BUILD_NUMBER
+          - docker push 123456789012.dkr.ecr.us-east-1.amazonaws.com/nbc-payment-api:$BITBUCKET_BUILD_NUMBER
+          - echo "Docker image pushed: nbc-payment-api:$BITBUCKET_BUILD_NUMBER"
+
+    - step: &deploy-dev
+        name: Deploy to ECS Dev
+        deployment: dev
+        script:
+          - export AWS_ACCESS_KEY_ID=[REDACTED]
+          - export AWS_SECRET_ACCESS_KEY=[REDACTED]
+          - export TWILIO_AUTH_TOKEN=[REDACTED]
+          - export DATADOG_API_KEY=[REDACTED]
+          - aws ecs update-service
+            --cluster nbc-payment-cluster-dev
+            --service nbc-payment-api-dev
+            --force-new-deployment
+            --region us-east-1
+          - echo "Deploying build $BITBUCKET_BUILD_NUMBER to dev environment"
+          - sleep 30
+          - curl -f https://dev.payment.nbc.internal/health || exit 1
+
+    - step: &integration-tests
+        name: Integration Tests
+        caches:
+          - maven
+        script:
+          - export DB_PASSWORD=[REDACTED]
+          - export REDIS_PASSWORD=[REDACTED]
+          - mvn verify -Pintegration-tests
+            -Dtest.env=dev
+            -Dtest.base.url=https://dev.payment.nbc.internal
+          - echo "Integration tests complete on build $BITBUCKET_BUILD_NUMBER"
+          - echo "Branch: $BITBUCKET_BRANCH | Repo: $BITBUCKET_REPO_SLUG"
+
+    - step: &deploy-staging
+        name: Deploy to ECS Staging
+        deployment: staging
+        script:
+          - export AWS_ACCESS_KEY_ID=[REDACTED]
+          - export AWS_SECRET_ACCESS_KEY=[REDACTED]
+          - export SLACK_WEBHOOK_URL=[REDACTED]
+          - aws ecs update-service
+            --cluster nbc-payment-cluster-staging
+            --service nbc-payment-api-staging
+            --force-new-deployment
+            --region us-east-1
+          - echo "Deploying build $BITBUCKET_BUILD_NUMBER to staging"
+          - sleep 45
+          - curl -f https://staging.payment.nbc.internal/health || exit 1
+          - curl -X POST "$SLACK_WEBHOOK_URL"
+            -d "{\"text\":\"Staging deploy complete: nbc-payment-api build $BITBUCKET_BUILD_NUMBER\"}"
+
+    - step: &performance-tests
+        name: Performance Baseline Test
+        caches:
+          - maven
+        script:
+          - export KAFKA_SASL_PASSWORD=[REDACTED]
+          - mvn gatling:test
+            -Dgatling.simulationClass=nbc.payment.perf.PaymentApiSimulation
+            -Dgatling.baseUrl=https://staging.payment.nbc.internal
+          - echo "Performance tests complete for build $BITBUCKET_BUILD_NUMBER"
+          - echo "Branch: $BITBUCKET_BRANCH"
+
+    - step: &deploy-prod
+        name: Deploy to ECS Production
+        deployment: production
+        trigger: manual
+        script:
+          - export AWS_ACCESS_KEY_ID=[REDACTED]
+          - export AWS_SECRET_ACCESS_KEY=[REDACTED]
+          - export SLACK_WEBHOOK_URL=[REDACTED]
+          - aws ecs update-service
+            --cluster nbc-payment-cluster-prod
+            --service nbc-payment-api-prod
+            --force-new-deployment
+            --region us-east-1
+          - echo "PRODUCTION deploy initiated: build $BITBUCKET_BUILD_NUMBER branch $BITBUCKET_BRANCH"
+          - sleep 60
+          - curl -f https://payment.nbc.com/health || exit 1
+          - curl -X POST "$SLACK_WEBHOOK_URL"
+            -d "{\"text\":\"PRODUCTION deploy COMPLETE: nbc-payment-api $BITBUCKET_BUILD_NUMBER\"}"
+
+    - step: &smoke-test-prod
+        name: Production Smoke Tests
+        script:
+          - export STRIPE_SECRET_KEY=[REDACTED]
+          - mvn verify -Psmoke-tests
+            -Dtest.env=production
+            -Dtest.base.url=https://payment.nbc.com
+          - echo "Production smoke tests passed: build $BITBUCKET_BUILD_NUMBER"
+
+pipelines:
+  default:
+    - step: *build-and-test
+    - step: *sonar-analysis
+
+  branches:
+    main:
+      - step: *build-and-test
+      - step: *sonar-analysis
+      - step: *docker-build-push
+      - step: *deploy-dev
+      - step: *integration-tests
+      - step: *deploy-staging
+      - step: *performance-tests
+      - step:
+          <<: *deploy-prod
+          trigger: manual
+      - step: *smoke-test-prod
+
+    release/*:
+      - step: *build-and-test
+      - step: *sonar-analysis
+      - step: *docker-build-push
+      - step: *deploy-staging
+      - step: *performance-tests
+
+    feature/*:
+      - step: *build-and-test
+      - step: *sonar-analysis
+
+    hotfix/*:
+      - step: *build-and-test
+      - step: *sonar-analysis
+      - step: *docker-build-push
+      - step: *deploy-dev
+      - step: *integration-tests

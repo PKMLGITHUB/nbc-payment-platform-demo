@@ -1,0 +1,77 @@
+image: maven:3.9-eclipse-temurin-11
+
+definitions:
+  steps:
+    - step: &build-worker
+        name: Build & Unit Test
+        caches:
+          - maven
+        script:
+          - export KAFKA_SASL_PASSWORD=[REDACTED]
+          - export AWS_ACCESS_KEY_ID=[REDACTED]
+          - export AWS_SECRET_ACCESS_KEY=[REDACTED]
+          - export DB_PASSWORD=[REDACTED]
+          - export REDIS_PASSWORD=[REDACTED]
+          - mvn clean package
+          - mvn test
+        artifacts:
+          - target/nbc-payment-worker-*.jar
+
+    - step: &sonar-worker
+        name: Code Quality
+        script:
+          - export SONAR_TOKEN=[REDACTED]
+          - mvn sonar:sonar
+              -Dsonar.projectKey=nbc-payment-worker
+              -Dsonar.login=$SONAR_TOKEN
+
+    - step: &docker-worker
+        name: Docker Build & Push
+        services:
+          - docker
+        script:
+          - export AWS_ACCESS_KEY_ID=[REDACTED]
+          - export AWS_SECRET_ACCESS_KEY=[REDACTED]
+          - docker build -t nbc-payment-worker:$BITBUCKET_BUILD_NUMBER .
+          - docker push $AWS_ACCOUNT_ID.dkr.ecr.us-east-1.amazonaws.com/nbc-payment-worker:$BITBUCKET_BUILD_NUMBER
+
+pipelines:
+  default:
+    - step: *build-worker
+    - step: *sonar-worker
+
+  branches:
+    develop:
+      - step: *build-worker
+      - step: *sonar-worker
+      - step: *docker-worker
+      - step:
+          name: Deploy Worker to Dev
+          deployment: dev
+          script:
+            - export AWS_ACCESS_KEY_ID=[REDACTED]
+            - export AWS_SECRET_ACCESS_KEY=[REDACTED]
+            - aws ecs update-service --cluster nbc-dev --service payment-worker --force-new-deployment
+            - sleep 30
+      - step:
+          name: Worker Integration Tests
+          script:
+            - mvn verify -Pintegration-tests -Denv=dev
+
+    main:
+      - step: *build-worker
+      - step: *sonar-worker
+      - step: *docker-worker
+      - step:
+          name: Deploy Worker to Staging
+          deployment: staging
+          script:
+            - export AWS_ACCESS_KEY_ID=[REDACTED]
+            - export AWS_SECRET_ACCESS_KEY=[REDACTED]
+            - aws ecs update-service --cluster nbc-staging --service payment-worker --force-new-deployment
+      - step:
+          name: Deploy Worker to Production
+          deployment: production
+          trigger: manual
+          script:
+            - aws ecs update-service --cluster nbc-prod --service payment-worker --force-new-deployment

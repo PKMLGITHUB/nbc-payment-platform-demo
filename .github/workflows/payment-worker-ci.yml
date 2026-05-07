@@ -1,0 +1,97 @@
+name: Payment Worker CI
+
+on:
+  push:
+    branches: [main, develop]
+    paths: ['payment-worker/**']
+  pull_request:
+    branches: [main]
+    paths: ['payment-worker/**']
+
+permissions:
+  contents: read
+  id-token: write
+  security-events: write
+
+jobs:
+  build-test:
+    name: Build & Test Worker
+    runs-on: [self-hosted, nbc-java-runner]
+    defaults:
+      run:
+        working-directory: payment-worker
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 11
+        uses: actions/setup-java@v4
+        with:
+          java-version: '11'
+          distribution: 'temurin'
+          cache: 'maven'
+
+      - name: Build with Maven
+        run: mvn clean package -DskipTests
+
+      - name: Run unit tests
+        run: mvn test
+
+      - name: Upload test results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: worker-test-results
+          path: payment-worker/target/surefire-reports/
+
+  security-scan:
+    name: Security Scan
+    runs-on: [self-hosted, nbc-security-runner]
+    needs: build-test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/github-actions-nbc
+          aws-region: us-east-1
+
+      - name: SonarQube scan
+        working-directory: payment-worker
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: mvn sonar:sonar -Dsonar.projectKey=nbc-payment-worker
+
+  deploy:
+    name: Deploy Worker
+    runs-on: [self-hosted, nbc-infra-runner]
+    needs: [build-test, security-scan]
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/github-actions-nbc
+          aws-region: us-east-1
+
+      - name: Deploy to ECS Staging
+        run: |
+          aws ecs update-service \
+            --cluster nbc-staging \
+            --service payment-worker \
+            --force-new-deployment
+
+      - name: Deploy to Production
+        if: github.ref == 'refs/heads/main'
+        environment: production
+        run: |
+          aws ecs update-service \
+            --cluster nbc-prod \
+            --service payment-worker \
+            --force-new-deployment
